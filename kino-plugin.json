@@ -1,7 +1,7 @@
 {
   "id": "lacartoons-source",
   "name": "LACartoons",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "apiVersion": 9,
   "entry": "plugin.js",
   "description": "Series animadas de LACartoons con episodios y reproducción desde sus videos públicos.",
