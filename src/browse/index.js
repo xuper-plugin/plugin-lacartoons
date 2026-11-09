@@ -14,7 +14,9 @@ import { makeMetaCache } from "./metaCache.js";
 
 const TAB_KEY = "browseTab";
 const SNAP_PREFIX = "browse1:";
-const SNAP_TTL_MS = 12 * 3600 * 1000;
+// A kept copy older than this is not drawn. A copy is drawn whatever its age under it (the next tick refreshes it, `whole` stays false).
+const SNAP_TTL_MS = 7 * 24 * 3600 * 1000;
+const HOME_KEY = "home1"; // the rows home() keeps (plugin.js): the first four are the ones the "inicio" tab shows
 const SNAP_MAX = 20 * 1024;
 const RECENT_KEY = "recent1";
 const RECENT_MAX = 12;
@@ -77,13 +79,22 @@ export function makeBrowse({ kino, loadTab, searchTitles }) {
     }
   }
 
+  /** The "inicio" tab has the rows home() keeps (the catalogue and the first three categories): with no copy of its own it is drawn from those. */
+  function homeSeed(tab) {
+    if (tab !== "inicio") return null;
+    try {
+      const o = JSON.parse(get(HOME_KEY) || "null");
+      return o && Array.isArray(o.rows) && o.rows.length ? tabOf({ rows: o.rows.slice(0, 4) }) : null;
+    } catch (_) { return null; }
+  }
+
   const stored = () => { const t = get(TAB_KEY); return TAB_IDS.includes(t) ? t : null; };
   const remember = (tab) => set(TAB_KEY, tab);
 
   /** [tab]'s data for drawing: this sandbox's, else its kept copy (not "whole": the next tick refreshes it). */
   function dataOf(tab) {
     if (memo.has(tab)) return memo.get(tab).data;
-    const snap = readSnap(tab);
+    const snap = readSnap(tab) || homeSeed(tab);
     if (snap) { memo.set(tab, { data: snap, whole: false }); return snap; }
     return null;
   }

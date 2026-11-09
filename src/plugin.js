@@ -1,5 +1,6 @@
 /// <reference path="./kino.d.ts" />
 import { makeBrowse } from "./browse/index.js";
+import { makePageCache } from "./pageCache.js";
 
 // Kino plugin for LACartoons.
 // Supports OK.ru, CubeEmbed y Dhtpre.
@@ -82,6 +83,21 @@ async function get(url, timeoutMs = REQUEST_TIMEOUT_MS) {
   }
 
   return r.text();
+}
+
+const pageCache = makePageCache({ kino });
+
+// The front page (its first HOME_SIZE cards and its category links) and each category's first HOME_SIZE cards are asked of the site
+// once and shared by home(), section() and the browse screen.
+function frontPage() {
+  return pageCache.load("front", async () => {
+    const html = await get(BASE + "/");
+    return { cards: parseSeriesCards(html).slice(0, HOME_SIZE), cats: parseCategoryLinks(html) };
+  });
+}
+
+function categoryCards(category) {
+  return pageCache.load("cat:" + category.id, async () => parseSeriesCards(await get(category.url)).slice(0, HOME_SIZE));
 }
 
 function parseSeriesCards(html) {
@@ -181,50 +197,26 @@ export async function search(query) {
   return parseSeriesCards(html).slice(0, 100);
 }
 
+const HOME_KEY = "home1"; // the rows home() keeps: the browse screen's Inicio tab is drawn from them
+const HOME_MAX = 60 * 1024;
+
 export async function home() {
-  const html = await get(BASE + "/");
+  const front = await frontPage();
 
   const rows = [];
-  const all = parseSeriesCards(html);
 
-  if (all.length) {
+  if (front.cards.length) {
     rows.push({
       id: "catalogo",
       title: "Series",
       ref: "catalogo",
-      items: all.slice(0, HOME_SIZE),
+      items: front.cards,
     });
   }
 
-  const categories = parseCategoryLinks(html)
-    .slice(0, HOME_CATEGORIES);
-
   // En paralelo: una por una, varias categorías se comen los 20 s de home().
   const categoryRows = await Promise.all(
-    categories.map(async (category) => {
-      try {
-        const categoryHtml = await get(category.url);
-
-        const items = parseSeriesCards(categoryHtml)
-          .slice(0, HOME_SIZE);
-
-        return items.length
-          ? {
-              id: category.id,
-              title: category.title,
-              ref: category.url,
-              items,
-            }
-          : null;
-      } catch (e) {
-        log(
-          "No se pudo cargar la categoría",
-          category.title,
-          e && e.message ? e.message : e
-        );
-        return null;
-      }
-    })
+    front.cats.slice(0, HOME_CATEGORIES).map(categoryRow)
   );
 
   for (const row of categoryRows) {
@@ -233,7 +225,16 @@ export async function home() {
     }
   }
 
-  return rows.slice(0, 20);
+  const out = rows.slice(0, 20);
+
+  try {
+    const text = JSON.stringify({ at: Date.now(), rows: out });
+    if (out.length && text.length <= HOME_MAX) {
+      kino.storage.set(HOME_KEY, text);
+    }
+  } catch (_) { /* only the screen's first paint misses it */ }
+
+  return out;
 }
 
 // ---- the browse screen -------------------------------------------------------------------------------------------
@@ -242,7 +243,7 @@ const SCREEN_CATEGORIES = 8;
 
 async function categoryRow(category) {
   try {
-    const items = parseSeriesCards(await get(category.url)).slice(0, HOME_SIZE);
+    const items = await categoryCards(category);
     return items.length ? { id: category.id, title: category.title, ref: category.url, items } : null;
   } catch (e) {
     log("No se pudo cargar la categoría", category.title, e && e.message ? e.message : e);
@@ -253,13 +254,12 @@ async function categoryRow(category) {
 // One tab of the browse screen as a section page: Inicio is the catalogue and the first three categories (as home() builds them),
 // Categorías the next eight.
 async function tabPage(tab) {
-  const html = await get(BASE + "/");
-  const categories = parseCategoryLinks(html);
+  const front = await frontPage();
+  const categories = front.cats;
   if (tab === "categorias") {
     return { rows: (await Promise.all(categories.slice(3, 3 + SCREEN_CATEGORIES).map(categoryRow))).filter(Boolean) };
   }
-  const all = parseSeriesCards(html);
-  const rows = all.length ? [{ id: "catalogo", title: "Series", ref: "catalogo", items: all.slice(0, HOME_SIZE) }] : [];
+  const rows = front.cards.length ? [{ id: "catalogo", title: "Series", ref: "catalogo", items: front.cards }] : [];
   for (const row of await Promise.all(categories.slice(0, 3).map(categoryRow))) if (row) rows.push(row);
   return { rows };
 }

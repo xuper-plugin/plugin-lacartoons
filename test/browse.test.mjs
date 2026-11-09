@@ -221,3 +221,12 @@ test("metadata is asked for the name without its brackets, with the year", async
   assert.deepEqual(metaAsk({ id: "a", title: "Kick (2023)", kind: "movie" }), { id: "a", title: "Kick", kind: "movie", year: 2023 });
   assert.deepEqual(metaAsk({ id: "b", title: "DARK (Season 1)", kind: "series" }), { id: "b", title: "DARK", kind: "series" });
 });
+
+test("with no copy of its own, Inicio paints at once from the rows home() kept", async () => {
+  const kino = fakeKino();
+  kino.store.set("home1", JSON.stringify({ at: Date.now(), rows: pageOf("inicio").rows }));
+  const h = harness({ kino });
+  await h.send("open");
+  const r = await h.render();
+  assert.equal(types(r.tree).filter((x) => x === "titleRail").length, 2); // the slider waits for metadata; the rails are there
+});

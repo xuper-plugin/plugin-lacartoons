@@ -366,7 +366,8 @@ function makeMetaCache({ kino: kino2, clock = { now: () => Date.now() } }) {
 // src/browse/index.js
 var TAB_KEY = "browseTab";
 var SNAP_PREFIX = "browse1:";
-var SNAP_TTL_MS = 12 * 3600 * 1e3;
+var SNAP_TTL_MS = 7 * 24 * 3600 * 1e3;
+var HOME_KEY = "home1";
 var SNAP_MAX = 20 * 1024;
 var RECENT_KEY = "recent1";
 var RECENT_MAX = 12;
@@ -438,6 +439,15 @@ function makeBrowse({ kino: kino2, loadTab, searchTitles }) {
       }
     }
   }
+  function homeSeed(tab) {
+    if (tab !== "inicio") return null;
+    try {
+      const o = JSON.parse(get2(HOME_KEY) || "null");
+      return o && Array.isArray(o.rows) && o.rows.length ? tabOf({ rows: o.rows.slice(0, 4) }) : null;
+    } catch (_) {
+      return null;
+    }
+  }
   const stored = () => {
     const t = get2(TAB_KEY);
     return TAB_IDS.includes(t) ? t : null;
@@ -445,7 +455,7 @@ function makeBrowse({ kino: kino2, loadTab, searchTitles }) {
   const remember = (tab) => set(TAB_KEY, tab);
   function dataOf(tab) {
     if (memo.has(tab)) return memo.get(tab).data;
-    const snap = readSnap(tab);
+    const snap = readSnap(tab) || homeSeed(tab);
     if (snap) {
       memo.set(tab, { data: snap, whole: false });
       return snap;
@@ -625,6 +635,93 @@ function makeBrowse({ kino: kino2, loadTab, searchTitles }) {
   return { view, event, notePlayed };
 }
 
+// src/pageCache.js
+var PREFIX = "pc1:";
+var INDEX_KEY = "pc1:idx";
+var FRESH_MS = 15 * 60 * 1e3;
+var STALE_MS = 24 * 3600 * 1e3;
+var ENTRY_MAX = 48 * 1024;
+var TOTAL_MAX = 160 * 1024;
+function makePageCache({ kino: kino2, now = () => Date.now() }) {
+  const memo = /* @__PURE__ */ new Map();
+  const inflight = /* @__PURE__ */ new Map();
+  const getRaw = (k) => {
+    try {
+      return kino2.storage.get(k);
+    } catch (_) {
+      return null;
+    }
+  };
+  const setRaw = (k, v) => {
+    try {
+      kino2.storage.set(k, v);
+      return true;
+    } catch (_) {
+      return false;
+    }
+  };
+  const delRaw = (k) => {
+    try {
+      kino2.storage.set(k, "");
+    } catch (_) {
+    }
+  };
+  function readIndex() {
+    try {
+      const o = JSON.parse(getRaw(INDEX_KEY) || "[]");
+      return Array.isArray(o) ? o.filter((e) => e && typeof e.k === "string") : [];
+    } catch (_) {
+      return [];
+    }
+  }
+  function readKept(key) {
+    try {
+      const o = JSON.parse(getRaw(PREFIX + key) || "null");
+      return o && typeof o.at === "number" && o.v !== void 0 ? o : null;
+    } catch (_) {
+      return null;
+    }
+  }
+  function keep(key, entry) {
+    const text = JSON.stringify(entry);
+    if (text.length > ENTRY_MAX) return;
+    let index = readIndex().filter((e) => e.k !== key);
+    index.push({ k: key, at: entry.at, n: text.length });
+    index.sort((a, b) => a.at - b.at);
+    let total = index.reduce((s, e) => s + e.n, 0);
+    while (total > TOTAL_MAX && index.length > 1) {
+      const gone = index.shift();
+      total -= gone.n;
+      delRaw(PREFIX + gone.k);
+    }
+    if (setRaw(PREFIX + key, text)) setRaw(INDEX_KEY, JSON.stringify(index));
+  }
+  async function load(key, fetcher) {
+    const t = now();
+    let have = memo.get(key) || readKept(key);
+    if (have && !memo.has(key)) memo.set(key, have);
+    if (have && t - have.at < FRESH_MS) return have.v;
+    if (inflight.has(key)) return inflight.get(key);
+    const p = (async () => {
+      try {
+        const v = await fetcher();
+        const entry = { at: now(), v };
+        memo.set(key, entry);
+        keep(key, entry);
+        return v;
+      } catch (e) {
+        if (have && t - have.at < STALE_MS) return have.v;
+        throw e;
+      } finally {
+        inflight.delete(key);
+      }
+    })();
+    inflight.set(key, p);
+    return p;
+  }
+  return { load };
+}
+
 // src/plugin.js
 var BASE = "https://www.lacartoons.com";
 var CUBE_BASE = "https://cubeembed.rpmvid.com";
@@ -672,6 +769,16 @@ async function get(url, timeoutMs = REQUEST_TIMEOUT_MS) {
     );
   }
   return r.text();
+}
+var pageCache = makePageCache({ kino });
+function frontPage() {
+  return pageCache.load("front", async () => {
+    const html = await get(BASE + "/");
+    return { cards: parseSeriesCards(html).slice(0, HOME_SIZE), cats: parseCategoryLinks(html) };
+  });
+}
+function categoryCards(category) {
+  return pageCache.load("cat:" + category.id, async () => parseSeriesCards(await get(category.url)).slice(0, HOME_SIZE));
 }
 function parseSeriesCards(html) {
   const out = [];
@@ -732,51 +839,41 @@ async function search(query) {
   const html = await get(url);
   return parseSeriesCards(html).slice(0, 100);
 }
+var HOME_KEY2 = "home1";
+var HOME_MAX = 60 * 1024;
 async function home() {
-  const html = await get(BASE + "/");
+  const front = await frontPage();
   const rows = [];
-  const all = parseSeriesCards(html);
-  if (all.length) {
+  if (front.cards.length) {
     rows.push({
       id: "catalogo",
       title: "Series",
       ref: "catalogo",
-      items: all.slice(0, HOME_SIZE)
+      items: front.cards
     });
   }
-  const categories = parseCategoryLinks(html).slice(0, HOME_CATEGORIES);
   const categoryRows = await Promise.all(
-    categories.map(async (category) => {
-      try {
-        const categoryHtml = await get(category.url);
-        const items = parseSeriesCards(categoryHtml).slice(0, HOME_SIZE);
-        return items.length ? {
-          id: category.id,
-          title: category.title,
-          ref: category.url,
-          items
-        } : null;
-      } catch (e) {
-        log(
-          "No se pudo cargar la categor\xEDa",
-          category.title,
-          e && e.message ? e.message : e
-        );
-        return null;
-      }
-    })
+    front.cats.slice(0, HOME_CATEGORIES).map(categoryRow)
   );
   for (const row of categoryRows) {
     if (row) {
       rows.push(row);
     }
   }
-  return rows.slice(0, 20);
+  const out = rows.slice(0, 20);
+  try {
+    const text = JSON.stringify({ at: Date.now(), rows: out });
+    if (out.length && text.length <= HOME_MAX) {
+      kino.storage.set(HOME_KEY2, text);
+    }
+  } catch (_) {
+  }
+  return out;
 }
 var SCREEN_CATEGORIES = 8;
 async function categoryRow(category) {
   try {
-    const items = parseSeriesCards(await get(category.url)).slice(0, HOME_SIZE);
+    const items = await categoryCards(category);
     return items.length ? { id: category.id, title: category.title, ref: category.url, items } : null;
   } catch (e) {
     log("No se pudo cargar la categor\xEDa", category.title, e && e.message ? e.message : e);
@@ -784,13 +881,12 @@ async function categoryRow(category) {
   }
 }
 async function tabPage(tab) {
-  const html = await get(BASE + "/");
-  const categories = parseCategoryLinks(html);
+  const front = await frontPage();
+  const categories = front.cats;
   if (tab === "categorias") {
     return { rows: (await Promise.all(categories.slice(3, 3 + SCREEN_CATEGORIES).map(categoryRow))).filter(Boolean) };
   }
-  const all = parseSeriesCards(html);
-  const rows = all.length ? [{ id: "catalogo", title: "Series", ref: "catalogo", items: all.slice(0, HOME_SIZE) }] : [];
+  const rows = front.cards.length ? [{ id: "catalogo", title: "Series", ref: "catalogo", items: front.cards }] : [];
   for (const row of await Promise.all(categories.slice(0, 3).map(categoryRow))) if (row) rows.push(row);
   return { rows };
 }
